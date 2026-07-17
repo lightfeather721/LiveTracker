@@ -20,12 +20,11 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 enum class InferenceBackend(val wireValue: String, val displayName: String) {
-    CPU("cpu", "CPU"),
     GPU("gpu", "GPU");
 
     companion object {
         fun fromWire(value: String?): InferenceBackend =
-            entries.firstOrNull { it.wireValue == value } ?: CPU
+            entries.firstOrNull { it.wireValue == value } ?: GPU
     }
 }
 
@@ -43,7 +42,6 @@ data class ObjectRecognition(
  */
 class LocalObjectRecognizer(
     context: Context,
-    private val onBackendFallback: (InferenceBackend) -> Unit = {},
 ) : AutoCloseable {
     private val context = context.applicationContext
     private val executor = Executors.newSingleThreadExecutor()
@@ -51,7 +49,7 @@ class LocalObjectRecognizer(
     private val nextRequestId = AtomicLong(0)
     private val pending = ConcurrentHashMap<Long, PendingRequest>()
     private val pendingPreparations = ConcurrentHashMap<Long, PendingPreparation>()
-    @Volatile private var preferredBackend = InferenceBackend.CPU
+    @Volatile private var preferredBackend = InferenceBackend.GPU
     @Volatile private var closed = false
     private var serviceBound = false
 
@@ -258,6 +256,26 @@ class LocalObjectRecognizer(
         }
     }
 
+    /** Computes the color label without loading or invoking the Gemma model. */
+    fun analyzeColorOnly(
+        colorCrop: Bitmap,
+        onComplete: (ObjectRecognition) -> Unit,
+    ) {
+        executor.execute {
+            val dominant = try {
+                dominantColor(colorCrop)
+            } finally {
+                colorCrop.recycleSafely()
+            }
+            if (closed) return@execute
+            dispatch {
+                onComplete(
+                    fallback(dominant, "仅计算主体颜色，物体名称由云端模型识别"),
+                )
+            }
+        }
+    }
+
     override fun close() {
         closed = true
         failAllPending("识别已取消")
@@ -292,15 +310,8 @@ class LocalObjectRecognizer(
     }
 
     private fun handleServiceExit(message: String) {
-        val gpuWasActive = preferredBackend == InferenceBackend.GPU ||
-            pending.values.any { it.backend == InferenceBackend.GPU } ||
-            pendingPreparations.values.any { it.backend == InferenceBackend.GPU }
-        if (gpuWasActive) {
-            preferredBackend = InferenceBackend.CPU
-            mainHandler.post { onBackendFallback(InferenceBackend.CPU) }
-        }
-        failAllPending(if (gpuWasActive) "$message；已回退 CPU" else message)
-        failAllPreparations(if (gpuWasActive) "$message；已回退 CPU" else message)
+        failAllPending(message)
+        failAllPreparations(message)
     }
 
     private fun failAllPending(message: String) {

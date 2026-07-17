@@ -19,6 +19,8 @@ import androidx.lifecycle.LifecycleOwner
 import com.example.mousetracker.tracking.HybridSingleObjectTracker
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.min
 import org.opencv.core.CvType
 import org.opencv.core.Mat
@@ -148,6 +150,33 @@ class CameraSession(
             },
         )
         return SelectionCapture(frame, cropped)
+    }
+
+    /** Captures the object at its current tracked position when voice input begins. */
+    fun captureTrackedObject(cornersInView: FloatArray): Bitmap? {
+        if (!running || cornersInView.size != 8 || cornersInView.any { !it.isFinite() }) return null
+        val source = previewView?.bitmap ?: return null
+        if (source.width < 2 || source.height < 2) {
+            source.recycle()
+            return null
+        }
+        val left = floor(
+            minOf(cornersInView[0], cornersInView[2], cornersInView[4], cornersInView[6]),
+        ).toInt().coerceIn(0, source.width - 1)
+        val top = floor(
+            minOf(cornersInView[1], cornersInView[3], cornersInView[5], cornersInView[7]),
+        ).toInt().coerceIn(0, source.height - 1)
+        val right = ceil(
+            maxOf(cornersInView[0], cornersInView[2], cornersInView[4], cornersInView[6]),
+        ).toInt().coerceIn(left + 1, source.width)
+        val bottom = ceil(
+            maxOf(cornersInView[1], cornersInView[3], cornersInView[5], cornersInView[7]),
+        ).toInt().coerceIn(top + 1, source.height)
+        val crop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+        val result = crop.copy(Bitmap.Config.ARGB_8888, false)
+        if (crop !== source) crop.recycle()
+        source.recycle()
+        return result
     }
 
     override fun close() {

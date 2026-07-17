@@ -141,12 +141,7 @@ class LocalRecognitionService : Service() {
                 .setMaxTokens(MAX_CONTEXT_TOKENS)
                 .setMaxNumImages(1)
                 .setMaxTopK(1)
-                .setPreferredBackend(
-                    when (backend) {
-                        InferenceBackend.CPU -> LlmInference.Backend.CPU
-                        InferenceBackend.GPU -> LlmInference.Backend.GPU
-                    },
-                )
+                .setPreferredBackend(LlmInference.Backend.GPU)
                 .build(),
         ).also {
             inference = it

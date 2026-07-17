@@ -1,11 +1,16 @@
 package com.example.mousetracker
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.RectF
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -13,10 +18,27 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,21 +47,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -57,6 +83,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -64,7 +91,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,11 +101,20 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.mousetracker.ai.AiVisionClient
+import com.example.mousetracker.ai.ApiCredentialStore
 import com.example.mousetracker.camera.CameraSession
 import com.example.mousetracker.camera.SessionUpdate
 import com.example.mousetracker.camera.TrackingPhase
 import com.example.mousetracker.recognition.InferenceBackend
 import com.example.mousetracker.recognition.LocalObjectRecognizer
+import com.example.mousetracker.speech.SpeechRecognitionState
 import com.example.mousetracker.ui.MouseTrackerTheme
 import kotlin.math.abs
 import kotlin.math.max
@@ -89,7 +126,14 @@ import org.opencv.android.OpenCVLoader
 private const val SETTINGS_PREFERENCES = "live_tracker_settings"
 private const val BACKEND_PREFERENCE = "inference_backend"
 private const val INFO_OPACITY_PREFERENCE = "info_card_opacity"
+private const val AI_API_URL_PREFERENCE = "ai_api_url"
+private const val AI_MODEL_PREFERENCE = "ai_model"
+private const val CLOUD_ONLY_PREFERENCE = "cloud_only_recognition"
+private const val AUDIO_PERMISSION_REQUESTED_PREFERENCE = "audio_permission_requested"
 private const val DEFAULT_INFO_OPACITY = 0.48f
+private const val CLOUD_RECOGNITION_PROMPT =
+    "请识别框选图片中的主要物体，用一句中文说明它是什么、主体颜色或主要用途。"
+private val EmphasizedDecelerateEasing = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 
 private data class RecognitionUiState(
     val visible: Boolean = false,
@@ -97,7 +141,6 @@ private data class RecognitionUiState(
     val name: String = "未知",
     val colorName: String = "分析中",
     val colorArgb: Int = 0xFF808080.toInt(),
-    val detail: String = "Gemma 3n · 本地识别",
 )
 
 private data class EdgeAttachment(
@@ -153,6 +196,8 @@ class MainActivity : ComponentActivity() {
 private fun MouseTrackerApp(openCvReady: Boolean) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val liveTrackerViewModel: LiveTrackerViewModel = viewModel()
+    val speechState by liveTrackerViewModel.speechState.collectAsStateWithLifecycle()
     val preferences = remember(context) {
         context.getSharedPreferences(SETTINGS_PREFERENCES, Context.MODE_PRIVATE)
     }
@@ -178,13 +223,22 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                 .coerceIn(0.30f, 1.00f),
         )
     }
-    var settingsVisible by remember { mutableStateOf(false) }
-    val recognizer = remember {
-        LocalObjectRecognizer(context.applicationContext) { fallback ->
-            inferenceBackend = fallback
-            preferences.edit().putString(BACKEND_PREFERENCE, fallback.wireValue).apply()
-        }
+    val apiCredentialStore = remember(context) { ApiCredentialStore(context.applicationContext) }
+    var aiApiUrl by remember {
+        mutableStateOf(preferences.getString(AI_API_URL_PREFERENCE, "").orEmpty())
     }
+    var aiModel by remember {
+        mutableStateOf(preferences.getString(AI_MODEL_PREFERENCE, "").orEmpty())
+    }
+    var cloudOnlyRecognition by remember {
+        mutableStateOf(preferences.getBoolean(CLOUD_ONLY_PREFERENCE, false))
+    }
+    var aiApiKey by remember { mutableStateOf(apiCredentialStore.loadApiKey()) }
+    var audioPermissionRequestedBefore by remember {
+        mutableStateOf(preferences.getBoolean(AUDIO_PERMISSION_REQUESTED_PREFERENCE, false))
+    }
+    var settingsVisible by remember { mutableStateOf(false) }
+    val recognizer = remember { LocalObjectRecognizer(context.applicationContext) }
     var modelReady by remember { mutableStateOf(recognizer.hasModel()) }
     var modelBusy by remember { mutableStateOf(false) }
     var modelMessage by remember {
@@ -194,14 +248,50 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
     var backendReady by remember { mutableStateOf(false) }
     var backendBusy by remember { mutableStateOf(false) }
     var backendMessage by remember {
-        mutableStateOf(if (modelReady) "等待加载 CPU 模型" else "导入模型后才能加载推理后端")
+        mutableStateOf(if (modelReady) "等待加载 GPU 模型" else "导入模型后才能加载推理后端")
     }
     var recognition by remember { mutableStateOf(RecognitionUiState()) }
     var recognitionRequestId by remember { mutableStateOf(0L) }
-    DisposableEffect(session, recognizer) {
+    var voiceAskImage by remember { mutableStateOf<Bitmap?>(null) }
+    val clearVoiceAskImage: () -> Unit = {
+        voiceAskImage?.let { if (!it.isRecycled) it.recycle() }
+        voiceAskImage = null
+    }
+    var aiBusy by remember { mutableStateOf(false) }
+    var lastFailedAiText by remember { mutableStateOf<String?>(null) }
+    var lastFailedAiImage by remember { mutableStateOf<Bitmap?>(null) }
+    var retryGestureActive by remember { mutableStateOf(false) }
+    val clearAiRetryState: () -> Unit = {
+        lastFailedAiImage?.let { if (!it.isRecycled) it.recycle() }
+        lastFailedAiImage = null
+        lastFailedAiText = null
+        retryGestureActive = false
+    }
+    val aiClient = remember { AiVisionClient() }
+    DisposableEffect(session, recognizer, aiClient) {
         onDispose {
             session.close()
             recognizer.close()
+            aiClient.close()
+            clearVoiceAskImage()
+        }
+    }
+    DisposableEffect(lifecycleOwner, liveTrackerViewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                liveTrackerViewModel.cancelVoiceInputForLifecycle()
+                clearVoiceAskImage()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            liveTrackerViewModel.cancelVoiceInputForLifecycle()
+        }
+    }
+    LaunchedEffect(speechState.errorMessage) {
+        speechState.errorMessage?.let { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -221,6 +311,36 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
             update = SessionUpdate(TrackingPhase.ERROR, message = "需要相机权限才能预览")
         }
         startAfterPermission = false
+    }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val permanentlyDenied = !granted && audioPermissionRequestedBefore &&
+            (context as? Activity)?.let { activity ->
+                !ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    Manifest.permission.RECORD_AUDIO,
+                )
+            } == true
+        Toast.makeText(
+            context,
+            when {
+                granted -> "麦克风权限已开启，请再次长按询问 AI"
+                permanentlyDenied -> "麦克风权限已永久拒绝，请在系统设置中开启"
+                else -> "需要麦克风权限才能使用语音输入"
+            },
+            Toast.LENGTH_SHORT,
+        ).show()
+        if (permanentlyDenied) {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }
+        audioPermissionRequestedBefore = true
+        preferences.edit().putBoolean(AUDIO_PERMISSION_REQUESTED_PREFERENCE, true).apply()
     }
     val modelPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -247,7 +367,13 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
         }
     }
 
-    LaunchedEffect(modelReady, inferenceBackend, modelGeneration) {
+    LaunchedEffect(modelReady, inferenceBackend, modelGeneration, cloudOnlyRecognition) {
+        if (cloudOnlyRecognition) {
+            backendReady = false
+            backendBusy = false
+            backendMessage = "仅使用云端模型"
+            return@LaunchedEffect
+        }
         if (!modelReady) {
             backendReady = false
             backendBusy = false
@@ -264,7 +390,11 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
             backend = requestedBackend,
             forceReload = requestedGeneration > 0,
         ) { result ->
-            if (inferenceBackend == requestedBackend && modelGeneration == requestedGeneration) {
+            if (
+                !cloudOnlyRecognition &&
+                inferenceBackend == requestedBackend &&
+                modelGeneration == requestedGeneration
+            ) {
                 backendBusy = false
                 backendReady = result.isSuccess
                 backendMessage = result.fold(
@@ -276,6 +406,126 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
     }
 
     val running = update.phase !in setOf(TrackingPhase.STOPPED, TrackingPhase.ERROR)
+    val cloudAiConfigured = aiApiUrl.isNotBlank() && aiApiKey.isNotBlank() && aiModel.isNotBlank()
+    val submitAiRequest: (String, Bitmap) -> Unit = { recognizedText, sourceImage ->
+        val requestImage = sourceImage.copy(Bitmap.Config.ARGB_8888, false)
+        val retryImage = sourceImage.copy(Bitmap.Config.ARGB_8888, false)
+        val previousRetryImage = lastFailedAiImage
+        if (requestImage == null || retryImage == null) {
+            retryImage?.let { if (!it.isRecycled) it.recycle() }
+            requestImage?.let { if (!it.isRecycled) it.recycle() }
+            recognition = recognition.copy(analyzing = false)
+            Toast.makeText(context, "框选图片不可用，请重新框选目标", Toast.LENGTH_SHORT).show()
+        } else {
+            val requestId = recognitionRequestId
+            aiBusy = true
+            aiClient.ask(
+                apiUrl = aiApiUrl,
+                apiKey = aiApiKey,
+                model = aiModel,
+                userPrompt = recognizedText,
+                image = requestImage,
+            ) { result ->
+                if (requestId == recognitionRequestId) {
+                    aiBusy = false
+                    result.fold(
+                        onSuccess = { answer ->
+                            previousRetryImage?.let { if (!it.isRecycled) it.recycle() }
+                            if (!retryImage.isRecycled) retryImage.recycle()
+                            lastFailedAiText = null
+                            lastFailedAiImage = null
+                            recognition = recognition.copy(name = answer, analyzing = false)
+                        },
+                        onFailure = { error ->
+                            previousRetryImage?.let { if (!it.isRecycled) it.recycle() }
+                            lastFailedAiText = recognizedText
+                            lastFailedAiImage = retryImage
+                            recognition = recognition.copy(analyzing = false)
+                            Toast.makeText(
+                                context,
+                                "AI 请求失败：${error.message ?: "未知错误"}。可长按原按钮重试",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        },
+                    )
+                } else if (!retryImage.isRecycled) {
+                    retryImage.recycle()
+                }
+            }
+        }
+    }
+    val submitVoiceText: (String) -> Unit = { recognizedText ->
+        val image = voiceAskImage
+        voiceAskImage = null
+        if (image == null || image.isRecycled) {
+            Toast.makeText(context, "无法读取按下语音键时的画面，请重试", Toast.LENGTH_SHORT).show()
+        } else {
+            submitAiRequest(recognizedText, image)
+            if (!image.isRecycled) image.recycle()
+        }
+    }
+    val startVoiceAsk: () -> Unit = {
+        when {
+            !cloudAiConfigured -> {
+                Toast.makeText(context, "请先在设置中填写 API 地址、模型和密钥", Toast.LENGTH_SHORT).show()
+            }
+            aiBusy -> Unit
+            lastFailedAiText != null && lastFailedAiImage?.isRecycled == false -> {
+                retryGestureActive = true
+            }
+            speechState.isModelLoading -> {
+                Toast.makeText(context, "语音模型正在加载，请稍候", Toast.LENGTH_SHORT).show()
+            }
+            !speechState.isModelReady -> {
+                Toast.makeText(
+                    context,
+                    speechState.errorMessage ?: "语音模型尚未准备好",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED -> {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+            else -> {
+                val currentFrame = session.captureTrackedObject(update.cornersInView)
+                if (currentFrame == null) {
+                    Toast.makeText(context, "当前跟踪画面不可用，请重新框选目标", Toast.LENGTH_SHORT).show()
+                } else {
+                    clearVoiceAskImage()
+                    voiceAskImage = currentFrame
+                    liveTrackerViewModel.onVoicePressStarted()
+                }
+            }
+        }
+    }
+    val finishVoiceAsk: () -> Unit = {
+        if (retryGestureActive) {
+            retryGestureActive = false
+            val retryText = lastFailedAiText
+            val retryImage = lastFailedAiImage
+            if (!retryText.isNullOrBlank() && retryImage != null && !retryImage.isRecycled) {
+                submitAiRequest(retryText, retryImage)
+            }
+        } else {
+            liveTrackerViewModel.onVoicePressReleased(
+                onFinalText = submitVoiceText,
+                onError = { message ->
+                    clearVoiceAskImage()
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                },
+                onCancelled = clearVoiceAskImage,
+            )
+        }
+    }
+    val cancelVoiceAsk: () -> Unit = {
+        clearVoiceAskImage()
+        if (retryGestureActive) {
+            retryGestureActive = false
+        } else {
+            liveTrackerViewModel.onVoiceGestureCancelled()
+        }
+    }
     BackHandler(enabled = settingsVisible) { settingsVisible = false }
     Scaffold(
         topBar = {
@@ -297,6 +547,10 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                                     session.stop()
                                     recognition = RecognitionUiState()
                                 }
+                                liveTrackerViewModel.cancelVoiceInputForLifecycle()
+                                clearVoiceAskImage()
+                                clearAiRetryState()
+                                aiBusy = false
                                 settingsVisible = true
                             },
                         ) {
@@ -307,27 +561,75 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
             )
         },
     ) { insets ->
-        if (settingsVisible) {
-            SettingsScreen(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(insets),
-                opacity = infoCardOpacity,
-                onOpacityChange = { value ->
-                    infoCardOpacity = value.coerceIn(0.30f, 1.00f)
-                    preferences.edit()
-                        .putFloat(INFO_OPACITY_PREFERENCE, infoCardOpacity)
-                        .apply()
-                },
-            )
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(insets)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+        AnimatedContent(
+            targetState = settingsVisible,
+            transitionSpec = {
+                if (targetState) {
+                    (slideInHorizontally(
+                        animationSpec = tween(280),
+                        initialOffsetX = { width -> width / 4 },
+                    ) + fadeIn(animationSpec = tween(220))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(220),
+                            targetOffsetX = { width -> -width / 10 },
+                        ) + fadeOut(animationSpec = tween(140)))
+                } else {
+                    (slideInHorizontally(
+                        animationSpec = tween(280),
+                        initialOffsetX = { width -> -width / 4 },
+                    ) + fadeIn(animationSpec = tween(220))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(220),
+                            targetOffsetX = { width -> width / 10 },
+                        ) + fadeOut(animationSpec = tween(140)))
+                }
+            },
+            label = "settings-transition",
+        ) { showSettings ->
+            if (showSettings) {
+                SettingsScreen(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(insets),
+                    opacity = infoCardOpacity,
+                    apiUrl = aiApiUrl,
+                    apiKey = aiApiKey,
+                    model = aiModel,
+                    cloudOnlyRecognition = cloudOnlyRecognition,
+                    onOpacityChange = { value ->
+                        infoCardOpacity = value.coerceIn(0.30f, 1.00f)
+                        preferences.edit()
+                            .putFloat(INFO_OPACITY_PREFERENCE, infoCardOpacity)
+                            .apply()
+                    },
+                    onApiUrlChange = { value ->
+                        aiApiUrl = value
+                        preferences.edit().putString(AI_API_URL_PREFERENCE, value).apply()
+                    },
+                    onApiKeyChange = { value ->
+                        aiApiKey = value
+                        runCatching { apiCredentialStore.saveApiKey(value) }
+                            .onFailure {
+                                Toast.makeText(context, "API 密钥保存失败", Toast.LENGTH_SHORT).show()
+                            }
+                    },
+                    onModelChange = { value ->
+                        aiModel = value
+                        preferences.edit().putString(AI_MODEL_PREFERENCE, value).apply()
+                    },
+                    onCloudOnlyRecognitionChange = { enabled ->
+                        cloudOnlyRecognition = enabled
+                        preferences.edit().putBoolean(CLOUD_ONLY_PREFERENCE, enabled).apply()
+                    },
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(insets)
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
             PreviewPanel(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -341,6 +643,16 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                 backendBusy = backendBusy,
                 backendReady = backendReady,
                 infoCardOpacity = infoCardOpacity,
+                cloudAiConfigured = cloudAiConfigured,
+                cloudOnlyRecognition = cloudOnlyRecognition,
+                aiImageAvailable = running &&
+                    update.phase == TrackingPhase.TRACKING &&
+                    update.cornersInView.size == 8,
+                speechState = speechState,
+                aiBusy = aiBusy,
+                aiRetryAvailable = lastFailedAiText != null &&
+                    lastFailedAiImage?.isRecycled == false,
+                retryGestureActive = retryGestureActive,
                 modelMessage = if (modelBusy || !modelReady) modelMessage else backendMessage,
                 inferenceBackend = inferenceBackend,
                 onBackendChange = { backend ->
@@ -348,10 +660,18 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                     preferences.edit().putString(BACKEND_PREFERENCE, backend.wireValue).apply()
                 },
                 onImportModel = { modelPicker.launch(arrayOf("application/octet-stream", "*/*")) },
+                onVoiceStart = startVoiceAsk,
+                onVoiceFinish = finishVoiceAsk,
+                onVoiceCancel = cancelVoiceAsk,
+                onVoiceDragChanged = liveTrackerViewModel::onVoiceDragChanged,
                 onPreviewReady = session::attachPreviewView,
                 onSelection = { selection ->
                     recognitionRequestId += 1
                     val requestId = recognitionRequestId
+                    liveTrackerViewModel.cancelVoiceInputForLifecycle()
+                    clearVoiceAskImage()
+                    clearAiRetryState()
+                    aiBusy = false
                     session.select(selection)
                     recognition = RecognitionUiState(visible = true, analyzing = true)
                     val capture = session.captureSelection(selection)
@@ -360,22 +680,42 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                             visible = true,
                             name = "未知",
                             colorName = "未知色",
-                            detail = "无法截取所选画面",
                         )
                     } else {
-                        recognizer.recognize(
-                            frame = capture.annotatedFrame,
-                            colorCrop = capture.selectedCrop,
-                        ) { result ->
-                            if (requestId == recognitionRequestId) {
-                                recognition = RecognitionUiState(
-                                    visible = true,
+                        if (cloudOnlyRecognition) {
+                            val cloudImage = capture.selectedCrop.copy(Bitmap.Config.ARGB_8888, false)
+                            capture.annotatedFrame.recycle()
+                            recognizer.analyzeColorOnly(capture.selectedCrop) { result ->
+                                if (requestId == recognitionRequestId) {
+                                    recognition = recognition.copy(
+                                        colorName = result.colorName,
+                                        colorArgb = result.colorArgb,
+                                    )
+                                }
+                            }
+                            if (cloudImage == null || cloudImage.isRecycled) {
+                                recognition = recognition.copy(
                                     analyzing = false,
-                                    name = result.name,
-                                    colorName = result.colorName,
-                                    colorArgb = result.colorArgb,
-                                    detail = result.detail,
+                                    name = "未知",
                                 )
+                            } else {
+                                submitAiRequest(CLOUD_RECOGNITION_PROMPT, cloudImage)
+                                if (!cloudImage.isRecycled) cloudImage.recycle()
+                            }
+                        } else {
+                            recognizer.recognize(
+                                frame = capture.annotatedFrame,
+                                colorCrop = capture.selectedCrop,
+                            ) { result ->
+                                if (requestId == recognitionRequestId) {
+                                    recognition = RecognitionUiState(
+                                        visible = true,
+                                        analyzing = false,
+                                        name = result.name,
+                                        colorName = result.colorName,
+                                        colorArgb = result.colorArgb,
+                                    )
+                                }
                             }
                         }
                     }
@@ -388,6 +728,10 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                 onClick = {
                     if (running) {
                         recognitionRequestId += 1
+                        liveTrackerViewModel.cancelVoiceInputForLifecycle()
+                        clearVoiceAskImage()
+                        clearAiRetryState()
+                        aiBusy = false
                         session.stop()
                         recognition = RecognitionUiState()
                     } else if (!openCvReady) {
@@ -403,7 +747,11 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                     .fillMaxWidth()
                     .height(56.dp),
                 enabled = running ||
-                    (openCvReady && modelReady && backendReady && !modelBusy && !backendBusy),
+                    (openCvReady && if (cloudOnlyRecognition) {
+                        cloudAiConfigured && !aiBusy
+                    } else {
+                        modelReady && backendReady && !modelBusy && !backendBusy
+                    }),
                 colors = if (running) {
                     ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 } else {
@@ -413,11 +761,13 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
                 Text(
                     when {
                         running -> "停止预览"
+                        cloudOnlyRecognition && !cloudAiConfigured -> "请先配置云端 AI"
                         backendBusy -> "正在加载 ${inferenceBackend.displayName}…"
                         else -> "启动预览"
                     },
                 )
             }
+                }
             }
         }
     }
@@ -427,10 +777,20 @@ private fun MouseTrackerApp(openCvReady: Boolean) {
 private fun SettingsScreen(
     modifier: Modifier = Modifier,
     opacity: Float,
+    apiUrl: String,
+    apiKey: String,
+    model: String,
+    cloudOnlyRecognition: Boolean,
     onOpacityChange: (Float) -> Unit,
+    onApiUrlChange: (String) -> Unit,
+    onApiKeyChange: (String) -> Unit,
+    onModelChange: (String) -> Unit,
+    onCloudOnlyRecognitionChange: (Boolean) -> Unit,
 ) {
     Column(
-        modifier = modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         Text(
@@ -481,6 +841,100 @@ private fun SettingsScreen(
             }
         }
 
+        SettingsInfoCardPreview(opacity = opacity)
+
+        Text(
+            text = "云端 AI",
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "仅使用云端模型",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "开启后不加载 Gemma 3n，框选目标后直接发送图片进行云端识别。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = cloudOnlyRecognition,
+                        onCheckedChange = onCloudOnlyRecognitionChange,
+                    )
+                }
+                Text(
+                    text = "使用兼容 OpenAI Chat Completions 图像与文字输入的接口。可填写服务器地址、API 基础地址或完整请求地址，应用会自动补全 chat/completions。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = apiUrl,
+                    onValueChange = onApiUrlChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("API 地址") },
+                    placeholder = { Text("https://example.com/v1") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = onModelChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("模型名称") },
+                    placeholder = { Text("支持图像输入的模型") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = onApiKeyChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("API 密钥") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                Text(
+                    text = "API 密钥由 Android Keystore 加密保存。语音仅在设备本地转成文字；松手后只发送最终文字和框选图片，原始音频不会保存或上传。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Text(
+            text = "设置会立即保存，并在下次启动应用时继续使用。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = "made by liu21",
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SettingsInfoCardPreview(opacity: Float) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
             text = "实时预览",
             style = MaterialTheme.typography.titleMedium,
@@ -508,23 +962,11 @@ private fun SettingsScreen(
                     name = "示例目标",
                     colorName = "橙色",
                     colorArgb = 0xFFD18446.toInt(),
-                    detail = "Gemma 3n · CPU 本地识别",
                 ),
                 opacity = opacity,
                 modifier = Modifier.width(172.dp),
             )
         }
-        Text(
-            text = "设置会立即保存，并在下次启动应用时继续使用。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            text = "made by liu21",
-            modifier = Modifier.align(Alignment.CenterHorizontally),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
@@ -539,10 +981,21 @@ private fun PreviewPanel(
     backendBusy: Boolean,
     backendReady: Boolean,
     infoCardOpacity: Float,
+    cloudAiConfigured: Boolean,
+    cloudOnlyRecognition: Boolean,
+    aiImageAvailable: Boolean,
+    speechState: SpeechRecognitionState,
+    aiBusy: Boolean,
+    aiRetryAvailable: Boolean,
+    retryGestureActive: Boolean,
     modelMessage: String,
     inferenceBackend: InferenceBackend,
     onBackendChange: (InferenceBackend) -> Unit,
     onImportModel: () -> Unit,
+    onVoiceStart: () -> Unit,
+    onVoiceFinish: () -> Unit,
+    onVoiceCancel: () -> Unit,
+    onVoiceDragChanged: (Float) -> Unit,
     onPreviewReady: (PreviewView) -> Unit,
     onSelection: (RectF) -> Unit,
 ) {
@@ -579,26 +1032,9 @@ private fun PreviewPanel(
                 .background(Color.Black),
         )
 
-        // Lowest overlay layer: stay attached to the edge that was right at selection
-        // time, rather than switching edges after the tracked quad rotates by 90°.
-        if (running && recognition.visible && cardAttachment != null) {
-            val x = cardAttachment.midpointX.roundToInt()
-            val y = (cardAttachment.midpointY - infoSize.height / 2f).roundToInt()
-            ObjectInfoCard(
-                state = recognition,
-                opacity = infoCardOpacity,
-                modifier = Modifier
-                    .offset { IntOffset(x, y) }
-                    .graphicsLayer {
-                        rotationZ = cardAttachment.rotationDegrees
-                        transformOrigin = TransformOrigin(0f, 0.5f)
-                    }
-                    .width(172.dp)
-                    .onSizeChanged { infoSize = it },
-            )
-        }
-
-        Canvas(
+        // Pointer input stays below the information card so its long-press button wins
+        // hit testing, while the visual tracking canvas can still be drawn above both.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(previewShape)
@@ -640,6 +1076,61 @@ private fun PreviewPanel(
                         },
                     )
                 },
+        )
+
+        // Lowest overlay layer: stay attached to the edge that was right at selection
+        // time, rather than switching edges after the tracked quad rotates by 90°.
+        if (cardAttachment != null) {
+            val x = cardAttachment.midpointX.roundToInt()
+            val y = (cardAttachment.midpointY - infoSize.height / 2f).roundToInt()
+            AnimatedVisibility(
+                visible = running && recognition.visible,
+                modifier = Modifier
+                    .offset { IntOffset(x, y) }
+                    .graphicsLayer {
+                        rotationZ = cardAttachment.rotationDegrees
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                    }
+                    .width(172.dp),
+                enter = fadeIn(
+                    animationSpec = tween(180, easing = EmphasizedDecelerateEasing),
+                ) + scaleIn(
+                    initialScale = 0.86f,
+                    transformOrigin = TransformOrigin(0f, 0.5f),
+                    animationSpec = tween(260, easing = EmphasizedDecelerateEasing),
+                ),
+                exit = fadeOut(animationSpec = tween(120)) + scaleOut(
+                    targetScale = 0.94f,
+                    transformOrigin = TransformOrigin(0f, 0.5f),
+                    animationSpec = tween(150),
+                ),
+                label = "object-info-card",
+            ) {
+                ObjectInfoCard(
+                    state = recognition,
+                    opacity = infoCardOpacity,
+                    showAskButton = true,
+                    cloudAiConfigured = cloudAiConfigured,
+                    aiImageAvailable = aiImageAvailable,
+                    speechState = speechState,
+                    aiBusy = aiBusy,
+                    aiRetryAvailable = aiRetryAvailable,
+                    retryGestureActive = retryGestureActive,
+                    onVoiceStart = onVoiceStart,
+                    onVoiceFinish = onVoiceFinish,
+                    onVoiceCancel = onVoiceCancel,
+                    onVoiceDragChanged = onVoiceDragChanged,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { infoSize = it },
+                )
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(previewShape),
         ) {
             if (running && update.cornersInView.size == 8) {
                 val c = update.cornersInView
@@ -683,6 +1174,8 @@ private fun PreviewPanel(
                 backendBusy = backendBusy,
                 backendReady = backendReady,
                 modelMessage = modelMessage,
+                cloudOnlyRecognition = cloudOnlyRecognition,
+                cloudAiConfigured = cloudAiConfigured,
                 inferenceBackend = inferenceBackend,
                 onBackendChange = onBackendChange,
                 onImportModel = onImportModel,
@@ -699,6 +1192,8 @@ private fun CameraIdlePanel(
     backendBusy: Boolean,
     backendReady: Boolean,
     modelMessage: String,
+    cloudOnlyRecognition: Boolean,
+    cloudAiConfigured: Boolean,
     inferenceBackend: InferenceBackend,
     onBackendChange: (InferenceBackend) -> Unit,
     onImportModel: () -> Unit,
@@ -754,61 +1249,51 @@ private fun CameraIdlePanel(
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "启动预览后拖动框选目标，所有分析均在设备本地完成。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(20.dp))
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.primaryContainer,
-            ) {
-                Text(
-                    text = "CameraX · 1× · On-device",
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Spacer(Modifier.height(24.dp))
+            if (cloudOnlyRecognition) {
                 FilterChip(
-                    selected = inferenceBackend == InferenceBackend.CPU,
-                    onClick = { onBackendChange(InferenceBackend.CPU) },
-                    enabled = !modelBusy,
-                    label = { Text("CPU") },
+                    selected = true,
+                    onClick = {},
+                    label = { Text("云端 AI") },
                 )
-                FilterChip(
-                    selected = inferenceBackend == InferenceBackend.GPU,
-                    onClick = { onBackendChange(InferenceBackend.GPU) },
-                    enabled = !modelBusy,
-                    label = { Text("GPU") },
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton(
-                onClick = onImportModel,
-                enabled = !modelBusy && !backendBusy,
-            ) {
-                Text(
-                    when {
-                        modelBusy -> "正在导入模型…"
-                        modelReady -> "更换本地模型"
-                        else -> "导入 Gemma 3n 模型"
-                    },
-                )
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = inferenceBackend == InferenceBackend.GPU,
+                        onClick = { onBackendChange(InferenceBackend.GPU) },
+                        enabled = !modelBusy,
+                        label = { Text("GPU") },
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onImportModel,
+                    enabled = !modelBusy && !backendBusy,
+                ) {
+                    Text(
+                        when {
+                            modelBusy -> "正在导入模型…"
+                            modelReady -> "更换本地模型"
+                            else -> "导入 Gemma 3n 模型"
+                        },
+                    )
+                }
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                text = modelMessage,
+                text = if (cloudOnlyRecognition) {
+                    if (cloudAiConfigured) "云端模型已配置，框选后自动识别" else "请先在设置中填写云端 AI 配置"
+                } else {
+                    modelMessage
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (modelReady && backendReady) {
+                color = if (
+                    (cloudOnlyRecognition && cloudAiConfigured) ||
+                    (!cloudOnlyRecognition && modelReady && backendReady)
+                ) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -824,21 +1309,36 @@ private fun ObjectInfoCard(
     state: RecognitionUiState,
     opacity: Float,
     modifier: Modifier = Modifier,
+    showAskButton: Boolean = false,
+    cloudAiConfigured: Boolean = false,
+    aiImageAvailable: Boolean = false,
+    speechState: SpeechRecognitionState = SpeechRecognitionState(),
+    aiBusy: Boolean = false,
+    aiRetryAvailable: Boolean = false,
+    retryGestureActive: Boolean = false,
+    onVoiceStart: () -> Unit = {},
+    onVoiceFinish: () -> Unit = {},
+    onVoiceCancel: () -> Unit = {},
+    onVoiceDragChanged: (Float) -> Unit = {},
 ) {
     val shape = RoundedCornerShape(18.dp)
-    Surface(
+    val glassColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+        alpha = opacity.coerceIn(0.30f, 1.00f),
+    )
+    Box(
         modifier = modifier
+            .graphicsLayer {
+                this.shape = shape
+                clip = true
+                shadowElevation = 6.dp.toPx()
+                compositingStrategy = CompositingStrategy.Offscreen
+            }
+            .background(glassColor)
             .border(
                 1.dp,
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.62f),
                 shape,
             ),
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(
-            alpha = opacity.coerceIn(0.30f, 1.00f),
-        ),
-        tonalElevation = 5.dp,
-        shadowElevation = 6.dp,
     ) {
         Column(
             modifier = Modifier
@@ -851,14 +1351,42 @@ private fun ObjectInfoCard(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary,
             )
-            Text(
-                text = if (state.analyzing) "识别中…" else state.name,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (state.analyzing) {
+            AnimatedContent(
+                targetState = if (state.analyzing) "识别中…" else state.name,
+                transitionSpec = {
+                    (fadeIn(
+                        animationSpec = tween(220, easing = EmphasizedDecelerateEasing),
+                    ) + slideInVertically(
+                        animationSpec = tween(260, easing = EmphasizedDecelerateEasing),
+                        initialOffsetY = { height -> height / 3 },
+                    )) togetherWith
+                        (fadeOut(animationSpec = tween(100)) + slideOutVertically(
+                            animationSpec = tween(140),
+                            targetOffsetY = { height -> -height / 4 },
+                        ))
+                },
+                label = "object-name",
+            ) { displayName ->
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            AnimatedVisibility(
+                visible = state.analyzing,
+                enter = fadeIn(animationSpec = tween(120)) + expandVertically(
+                    animationSpec = tween(180, easing = EmphasizedDecelerateEasing),
+                    expandFrom = Alignment.Top,
+                ),
+                exit = fadeOut(animationSpec = tween(90)) + shrinkVertically(
+                    animationSpec = tween(160, easing = EmphasizedDecelerateEasing),
+                    shrinkTowards = Alignment.Top,
+                ),
+                label = "local-recognition-progress",
+            ) {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -884,10 +1412,144 @@ private fun ObjectInfoCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (showAskButton && !state.analyzing) {
+                val speechScrollState = rememberScrollState()
+                LaunchedEffect(speechState.displayText, speechState.isRecording) {
+                    if (speechState.isRecording) {
+                        speechScrollState.animateScrollTo(speechScrollState.maxValue)
+                    }
+                }
+                AnimatedVisibility(
+                    visible = speechState.isRecording,
+                    enter = fadeIn(
+                        animationSpec = tween(160, easing = EmphasizedDecelerateEasing),
+                    ) + expandVertically(
+                        animationSpec = tween(240, easing = EmphasizedDecelerateEasing),
+                        expandFrom = Alignment.Top,
+                    ),
+                    exit = fadeOut(animationSpec = tween(100)) + shrinkVertically(
+                        animationSpec = tween(180, easing = EmphasizedDecelerateEasing),
+                        shrinkTowards = Alignment.Top,
+                    ),
+                    label = "speech-preview",
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp, max = 78.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.42f),
+                    ) {
+                        Text(
+                            text = speechState.displayText.ifBlank { "正在聆听…" },
+                            modifier = Modifier
+                                .verticalScroll(speechScrollState)
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                VoiceAskButton(
+                    cloudAiConfigured = cloudAiConfigured,
+                    imageAvailable = aiImageAvailable,
+                    modelLoading = speechState.isModelLoading,
+                    modelReady = speechState.isModelReady,
+                    modelError = speechState.errorMessage,
+                    recording = speechState.isRecording,
+                    sending = aiBusy,
+                    retryAvailable = aiRetryAvailable,
+                    retryGestureActive = retryGestureActive,
+                    onHoldStart = onVoiceStart,
+                    onDragChanged = onVoiceDragChanged,
+                    onRelease = onVoiceFinish,
+                    onCancel = onVoiceCancel,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceAskButton(
+    cloudAiConfigured: Boolean,
+    imageAvailable: Boolean,
+    modelLoading: Boolean,
+    modelReady: Boolean,
+    modelError: String?,
+    recording: Boolean,
+    sending: Boolean,
+    retryAvailable: Boolean,
+    retryGestureActive: Boolean,
+    onHoldStart: () -> Unit,
+    onDragChanged: (Float) -> Unit,
+    onRelease: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val cancelDistance = with(LocalDensity.current) { 80.dp.toPx() }
+    var cancelReady by remember { mutableStateOf(false) }
+    var accumulatedY by remember { mutableStateOf(0f) }
+    val enabled = cloudAiConfigured && imageAvailable &&
+        (modelReady || retryAvailable) && !sending
+    val label = when {
+        sending -> "正在询问 AI…"
+        cancelReady -> "松手取消"
+        retryGestureActive -> "松手重新发送"
+        recording -> "录音中 · 松手发送"
+        retryAvailable -> "长按重试发送"
+        modelLoading -> "语音模型加载中…"
+        !modelReady && modelError != null -> "语音模型加载失败"
+        !modelReady -> "语音模型未就绪"
+        !cloudAiConfigured -> "先在设置配置 AI"
+        !imageAvailable -> "请重新框选目标"
+        else -> "长按询问 AI"
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        accumulatedY = 0f
+                        cancelReady = false
+                        onHoldStart()
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        accumulatedY += dragAmount.y
+                        cancelReady = accumulatedY <= -cancelDistance
+                        onDragChanged(accumulatedY)
+                    },
+                    onDragEnd = {
+                        if (cancelReady) onCancel() else onRelease()
+                        accumulatedY = 0f
+                        cancelReady = false
+                    },
+                    onDragCancel = {
+                        onCancel()
+                        accumulatedY = 0f
+                        cancelReady = false
+                    },
+                )
+            },
+        shape = RoundedCornerShape(12.dp),
+        color = when {
+            cancelReady -> MaterialTheme.colorScheme.errorContainer
+            enabled -> MaterialTheme.colorScheme.primaryContainer
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        },
+    ) {
+        Box(contentAlignment = Alignment.Center) {
             Text(
-                text = state.detail,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = when {
+                    cancelReady -> MaterialTheme.colorScheme.onErrorContainer
+                    enabled -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
